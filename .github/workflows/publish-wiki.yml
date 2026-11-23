@@ -8,6 +8,7 @@ on:
       - 'examples/examples.md'
       - 'wiki/**'
       - '.github/workflows/publish-wiki.yml'
+  gollum:
   workflow_dispatch:
 
 permissions:
@@ -19,6 +20,7 @@ concurrency:
 
 jobs:
   publish:
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Check out documentation sources
@@ -117,7 +119,7 @@ jobs:
           remote="https://github.com/${GITHUB_REPOSITORY}.wiki.git"
 
           if ! git -c "http.extraheader=AUTHORIZATION: basic $auth" clone --depth 1 "$remote" wiki-checkout; then
-            echo "::error::The Wiki Git repository is unavailable. Open https://github.com/${GITHUB_REPOSITORY}/wiki and create its first Home page once, then rerun this workflow."
+            echo "::error::The Wiki Git repository is unavailable. Open https://github.com/${GITHUB_REPOSITORY}/wiki and create its first Home page once. Wiki creation triggers this workflow automatically; you can also rerun it from Actions."
             exit 1
           fi
 
