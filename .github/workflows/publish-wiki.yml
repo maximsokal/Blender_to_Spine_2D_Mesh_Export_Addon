@@ -1,0 +1,140 @@
+name: Publish maintained documentation to Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'examples/examples.md'
+      - 'wiki/**'
+      - '.github/workflows/publish-wiki.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out documentation sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare Wiki pages and rewrite relative links
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from urllib.parse import quote
+          import os
+          import posixpath
+          import re
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pages = {
+              "docs/README.md": "Documentation.md",
+              "docs/installation.md": "Installation.md",
+              "docs/usage.md": "Usage.md",
+              "docs/settings-reference.md": "Settings-Reference.md",
+              "docs/rig-profiles.md": "Rig-Profiles.md",
+              "docs/output-format.md": "Output-Format.md",
+              "docs/troubleshooting.md": "Troubleshooting.md",
+              "docs/architecture.md": "Architecture.md",
+              "docs/testing.md": "Testing.md",
+              "docs/submission.md": "Blender-Extensions-Submission.md",
+              "docs/CONTRIBUTING.md": "Contributing.md",
+              "examples/examples.md": "Examples.md",
+          }
+
+          output = Path("wiki-export")
+          output.mkdir(exist_ok=True)
+
+          # Keep public navigation and the landing page editable in the repository.
+          for name in ("Home.md", "_Sidebar.md"):
+              (output / name).write_text(
+                  (Path("wiki") / name).read_text(encoding="utf-8"),
+                  encoding="utf-8",
+              )
+
+          markdown_link = re.compile(r"(!?)\[([^\]]+)\]\(([^)]+)\)")
+
+          for source, wiki_filename in pages.items():
+              original = Path(source).read_text(encoding="utf-8")
+
+              def rewrite(match):
+                  image, label, target = match.groups()
+                  if target.startswith(("#", "/", "http://", "https://", "mailto:", "data:")):
+                      return match.group(0)
+                  if ":" in target.split("/", 1)[0]:
+                      return match.group(0)
+
+                  path, marker, fragment = target.partition("#")
+                  normalized = posixpath.normpath(
+                      posixpath.join(posixpath.dirname(source), path)
+                  )
+
+                  if normalized in pages and not image:
+                      mapped = pages[normalized].removesuffix(".md")
+                      destination = mapped + (marker + fragment if marker else "")
+                  else:
+                      url_path = quote(normalized, safe="/")
+                      if image:
+                          destination = f"https://raw.githubusercontent.com/{repo}/main/{url_path}"
+                      else:
+                          destination = f"https://github.com/{repo}/blob/main/{url_path}"
+                      if marker:
+                          destination += marker + fragment
+
+                  return f"{image}[{label}]({destination})"
+
+              rewritten = markdown_link.sub(rewrite, original)
+              canonical = f"https://github.com/{repo}/blob/main/{source}"
+              rewritten += (
+                  "\n\n---\n\n"
+                  f"*Canonical source: [\x60{source}\x60]({canonical}). "
+                  "Please propose corrections in the main repository.*\n"
+              )
+              (output / wiki_filename).write_text(rewritten, encoding="utf-8")
+
+          print(f"Prepared {len(list(output.glob('*.md')))} Wiki pages.")
+          PY
+
+      - name: Publish pages to the GitHub Wiki repository
+        shell: bash
+        env:
+          WIKI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # Authenticate to Git without storing the token in the remote URL.
+          auth="$(printf 'x-access-token:%s' "$WIKI_TOKEN" | base64 -w0)"
+          remote="https://github.com/${GITHUB_REPOSITORY}.wiki.git"
+
+          if ! git -c "http.extraheader=AUTHORIZATION: basic $auth" clone --depth 1 "$remote" wiki-checkout; then
+            echo "::error::The Wiki Git repository is unavailable. Open https://github.com/${GITHUB_REPOSITORY}/wiki and create its first Home page once, then rerun this workflow."
+            exit 1
+          fi
+
+          git -C wiki-checkout config user.name "github-actions[bot]"
+          git -C wiki-checkout config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Update managed pages without deleting unrelated Wiki pages.
+          for file in wiki-export/*.md; do
+            name="$(basename "$file")"
+            cp "$file" "wiki-checkout/$name"
+            git -C wiki-checkout add -- "$name"
+          done
+
+          if git -C wiki-checkout diff --cached --quiet; then
+            echo "Wiki already matches the maintained documentation."
+            exit 0
+          fi
+
+          git -C wiki-checkout commit -m "docs: synchronize Wiki with maintained documentation (${GITHUB_SHA})"
+          git -C wiki-checkout -c "http.extraheader=AUTHORIZATION: basic $auth" push origin HEAD
